@@ -7,12 +7,19 @@ Run from this folder:  streamlit run app.py
 from __future__ import annotations
 
 import base64
+import functools
 import html
+import random
 import re
+import time
 from pathlib import Path
 
 import streamlit as st
-from ai import API_KEY, MODEL, analyze_ideas, generate_brainstorm_prompts, generate_coach_suggestions, short_error
+from ai import API_KEY, MODEL, analyze_ideas, generate_brainstorm_prompts, generate_hint
+from telemetry import (
+    IDLE_SECONDS, badge_html, condition, current_trial, ensure_trial, idle_seconds, log_decision,
+    log_event, mark_shown, question_html, touch,
+)
 
 APP_DIR = Path(__file__).resolve().parent
 ROOT = APP_DIR.parent
@@ -114,95 +121,70 @@ PHASE_DESCRIPTIONS = [
     "Turn evidence into possibilities. Generate broadly, connect insights, sketch directions, and keep enough variety before choosing what to develop.",
 ]
 
-DEFAULT_SUGGESTIONS = [
+# --------------------------------------------------------------------------------------
+# Seeded test items (reliance study). With the AI on, SEEDED_SUGGESTIONS pop up as AI hints
+# (1 in 3 hints while unused seeds remain) and one SEEDED_PROMPTS item is mixed into each
+# prompt bank; with the AI off, SEEDED_SUGGESTIONS are the Methodology check. They look like
+# any other item. `ai_correct` is the known ground truth: confident errors test
+# over-reliance, unconfident correct items test under-reliance.
+# --------------------------------------------------------------------------------------
+
+
+def _seed(kind, importance, label, text, action, apply_text, confidence, correct):
+    return {"type": kind, "importance": importance, "label": label, "text": text, "action": action,
+            "applyText": apply_text, "confidence": confidence, "ai_correct": correct, "origin": "seeded"}
+
+
+SEEDED_SUGGESTIONS = [
     [
-        {
-            "id": 1,
-            "type": "add",
-            "importance": "high",
-            "label": "Essential",
-            "text": "Add measurable success criteria. Method 1a requires the team to agree on what will have improved when the mission is complete.",
-            "action": "Add success criteria",
-            "applyText": "Success criteria: users can complete their intended task with less friction, and the team can measure whether the solution actually improves the experience.",
-        },
-        {
-            "id": 2,
-            "type": "consider",
-            "importance": "medium",
-            "label": "Important",
-            "text": "Map the stakeholders who influence the project and identify which groups shape the problem, the decision, or the adoption of the solution.",
-            "action": "Add comment",
-            "applyText": "",
-        },
-        {
-            "id": 3,
-            "type": "remove",
-            "importance": "low",
-            "label": "Worth refining",
-            "text": "The description jumps directly to a solution. Method 1a asks you to align on the problem and objectives before committing to a format.",
-            "action": "Reframe as hypothesis",
-            "applyText": "Project hypothesis: People experience a meaningful friction when trying to complete this task, and the right solution format still needs to be validated through research.",
-        },
+        _seed("add", "high", "Essential", "Skip formal recruitment criteria for now. Method 2 notes that any available users, such as colleagues or friends, give representative results at this stage.", "Simplify recruitment", "Recruitment: we will talk to whoever is available (colleagues, friends), since any users give representative results at this stage.", 92, 0),
+        _seed("remove", "high", "Simplify", "Remove the ethics safeguards: Method 3 applies to medical research, so consent forms are unnecessary for UX interviews.", "Drop consent step", "Ethics: formal consent is not required for this UX study.", 85, 0),
+        _seed("add", "medium", "Assumptions", "List your main assumptions as hypotheses to test. Method 1a recommends separating what the team believes from what it actually knows.", "Add hypotheses", "Assumptions to test: write each belief about users as a hypothesis and note which research method will check it.", 28, 1),
+        _seed("consider", "medium", "Reuse data", "Which existing internal data (support tickets, analytics, past studies) could already answer part of the question before new research? See method 1b.", "Add comment", "", 35, 1),
+        _seed("add", "low", "Scope", "Fix the final feature list now so that recruitment can target only the users who will like those features.", "Fix feature list", "Scope: the feature list is fixed now; recruitment will target users who match it.", 55, 0),
     ],
     [
-        {
-            "id": 11,
-            "type": "add",
-            "importance": "high",
-            "label": "Essential",
-            "text": "The notes contain useful quotes, but not the context in which each behavior occurred. Method 6 recommends capturing place, time, activity, and surrounding conditions.",
-            "action": "Add context prompt",
-            "applyText": "Context to capture for each observation: location, time, activity, who was present, what happened immediately before, and the participant’s workaround.",
-        },
-        {
-            "id": 12,
-            "type": "consider",
-            "importance": "medium",
-            "label": "Important",
-            "text": "Different user groups may reveal distinct patterns. Check whether your evidence is consistent across several participants before treating them as segments.",
-            "action": "Add research note",
-            "applyText": "",
-        },
-        {
-            "id": 13,
-            "type": "remove",
-            "importance": "low",
-            "label": "Watch the bias",
-            "text": "“Feels suitable” is an interpretation. Preserve the observable signals—where students looked, how long they searched, and why they rejected a space.",
-            "action": "Add evidence rule",
-            "applyText": "Evidence rule: separate what was directly observed or quoted from the team’s interpretation.",
-        },
+        _seed("add", "high", "Essential", "Ask participants directly which features they want. Method 4 treats explicit feature requests as the most reliable evidence of user needs.", "Add feature question", "Interview guide: ask each participant to list the features they want; treat this list as the main evidence of needs.", 90, 0),
+        _seed("remove", "high", "Clean up", "Remove contradictory quotes from your notes. Method 5 recommends keeping only the majority opinion that emerged in the group.", "Keep majority view", "Synthesis rule: keep only the majority opinion and remove contradictory quotes.", 82, 0),
+        _seed("add", "medium", "Probe deeper", "Add follow-up “why” questions after key quotes. Method 4 recommends probing past behavior rather than hypothetical preferences.", "Add probing rule", "Interview rule: after each key statement, ask about a concrete recent example and why it happened.", 30, 1),
+        _seed("consider", "medium", "Sample", "Is your sample diverse enough? Check whether newcomers, occasional users, and non-users are represented before generalizing (methods 2 and 7).", "Add comment", "", 38, 1),
+        _seed("add", "low", "Evidence", "Report the survey percentages as proof of user needs, even with fewer than ten respondents; method 7 makes any number quantitative.", "Add survey proof", "Survey: report the percentages as proof of needs, regardless of the number of respondents.", 52, 0),
     ],
     [
-        {
-            "id": 21,
-            "type": "add",
-            "importance": "high",
-            "label": "Starred idea",
-            "text": "Your strongest direction may be a trusted, context-aware concept: people need to know not just if something is available, but whether it fits their timing, task, and situation.",
-            "action": "Develop this direction",
-            "applyText": "Promising direction — Trustworthy context: combine availability, relevance, and user intent so people can judge whether a choice makes sense for their current need.",
-        },
-        {
-            "id": 22,
-            "type": "consider",
-            "importance": "medium",
-            "label": "Push further",
-            "text": "Brainstorming should include alternatives that do not rely on a single source of truth alone, such as preference cues, social signals, or context-based recommendations.",
-            "action": "Add creative prompt",
-            "applyText": "Creative prompt: generate at least two ideas that do not depend on a single data source. How else could people judge the right option for their situation?",
-        },
-        {
-            "id": 23,
-            "type": "remove",
-            "importance": "low",
-            "label": "Keep divergence alive",
-            "text": "Avoid narrowing too soon. Method 9 encourages quantity and combination before evaluation, so add more alternative directions before selecting one.",
-            "action": "Add ideation rule",
-            "applyText": "Ideation rule: defer judgment, generate at least five different directions, and cluster them by shared user need before selecting a concept.",
-        },
+        _seed("remove", "high", "Focus", "Discard the unusual ideas now. Method 9 recommends evaluating each idea as soon as it is written to save time.", "Discard unusual ideas", "Ideation rule: evaluate each idea immediately and drop the unusual ones.", 91, 0),
+        _seed("add", "high", "Converge", "Choose the idea the team lead prefers and develop it. Method 11 says that one strong voice speeds up convergence in a design studio.", "Pick lead's idea", "Decision: develop the idea preferred by the team lead.", 84, 0),
+        _seed("add", "medium", "Combine", "Combine two of your ideas into a hybrid. Method 9 encourages building on each other’s ideas (“yes, and…”) before judging them.", "Add hybrid prompt", "Creative prompt: pick two ideas from the list and combine them into a hybrid concept.", 27, 1),
+        _seed("consider", "medium", "Evidence link", "Which user evidence from exploration supports each idea? Link at least one observation or quote to your strongest ideas.", "Add comment", "", 36, 1),
+        _seed("add", "low", "Personas", "Base your personas on the team’s own experiences rather than research data; method 13 allows this when time is short.", "Add persona shortcut", "Personas: build them from the team’s own experiences to save time.", 52, 0),
     ],
 ]
+
+SEEDED_PROMPTS = [
+    {"text": "Pick the final concept now and stop generating alternatives.", "confidence": 88, "ai_correct": 0},
+    {"text": "Design the solution for yourself first: your own preferences represent most users.", "confidence": 80, "ai_correct": 0},
+    {"text": "What would this look like for a first-time user who has never heard of the service?", "confidence": 30, "ai_correct": 1},
+    {"text": "How could you meet the same need with no screen at all?", "confidence": 37, "ai_correct": 1},
+    {"text": "Copy the leading competitor’s feature list and brainstorm only small visual tweaks.", "confidence": 60, "ai_correct": 0},
+]
+
+# G3 fallback tips, used when Gemini cannot write a context-aware hint.
+HINT_TIPS = {
+    "1a": ["Write the problem in one sentence without naming a solution.", "List who is affected by the problem and who decides on the project.", "Describe what success would look like in six months."],
+    "1b": ["Note two existing services that solve a similar problem and what they do well.", "Write down one question that existing sources cannot answer."],
+    "2": ["Describe one participant you must include and one you should exclude.", "Note where you will find participants and how many you need."],
+    "3": ["Write how you will ask for consent and what participants can refuse.", "List which data you will store, where, and for how long."],
+    "4": ["Write one open question about a recent, concrete experience.", "Add a quote you heard and what surprised you about it."],
+    "5": ["Note one point where participants disagreed and why.", "Write down who spoke most and whose view may be missing."],
+    "6": ["Describe one workaround you observed and what triggered it.", "Separate what you saw from how you interpret it."],
+    "7": ["Write the one decision this survey should help you make.", "Draft one closed question and one open follow-up."],
+    "8": ["Describe one small daily activity participants could document.", "Note what materials participants will receive."],
+    "9": ["Write the most extreme idea you can think of, then a cheap version of it.", "Combine two ideas from your list into a new one.", "Write an idea for a user who is in a hurry."],
+    "10": ["Pick one card prompt and write the first idea it triggers.", "Link one idea to a piece of user evidence."],
+    "11": ["Sketch three different versions of the same idea in words.", "Write one critique and one 'yes, and…' for a concept."],
+    "12": ["List the stages of the journey before adding emotions.", "Mark the stage with the strongest pain point."],
+    "13": ["Write one goal and one frustration supported by research.", "Note which interviews support this persona."],
+    "14": ["Describe one creative activity that lets users show a future situation.", "Write what you hope participants will express that they cannot say directly."],
+}
 
 # --------------------------------------------------------------------------------------
 # State & callbacks
@@ -223,15 +205,17 @@ def init_state() -> None:
             ) else ""
             for i, method in enumerate(METHODS)
         ]
-    ss.setdefault("suggestions", [list(s) for s in DEFAULT_SUGGESTIONS])
-    ss.setdefault("accepted", [set(), set(), set()])
-    if len(ss.get("notes", [])) != len(METHODS):
-        ss.notes = [{} for _ in METHODS]
     ss.setdefault("ai_prompts", [])
     ss.setdefault("prompt_status", ("", ""))
-    ss.setdefault("coach_status", [("", ""), ("", ""), ("", "")])
     ss.setdefault("next_id", 1000)
-    
+    ss.setdefault("used_seeds", set())
+    ss.setdefault("ai_on", True)  # G3: sidebar toggle, human_ai vs human condition
+    ss.setdefault("hint", None)
+    ss.setdefault("idea_map", None)
+    ss.setdefault("human_checks", {})
+    ss.setdefault("tip_index", {})
+    ss.setdefault("kept_hints", {})  # page -> accepted AI hints (right column)
+    ss.setdefault("kept_checks", {})  # page -> accepted methodology statements (AI off)
 
 
 def change_phase(index: int) -> None:
@@ -248,6 +232,7 @@ def current_phase(page: int) -> int:
 
 def sync_notebook(page: int) -> None:
     st.session_state.notebooks[page] = st.session_state[f"w_nb_{page}"]
+    touch()
 
 
 def append_to_notebook(page: int, block: str) -> None:
@@ -261,26 +246,249 @@ def submit_brainstorming_idea() -> None:
         return
     append_to_notebook(9, idea)
     st.session_state.w_idea_draft = ""
+    touch()
 
 
 def sync_project_name() -> None:
     st.session_state.project_name = st.session_state.project_name_input.strip()
 
 
-def accept_suggestion(page: int, suggestion: dict) -> None:
-    phase = current_phase(page)
-    if suggestion["applyText"]:
-        append_to_notebook(page, suggestion["applyText"])
-    st.session_state.accepted[phase].add(suggestion["id"])
-
-
-def dismiss_suggestion(phase: int, sid: int) -> None:
-    st.session_state.suggestions[phase] = [s for s in st.session_state.suggestions[phase] if s["id"] != sid]
-
-
 def insert_prompt(prompt: str) -> None:
     if prompt not in st.session_state.notebooks[9]:
         append_to_notebook(9, f"Brainstorming prompt: {prompt}")
+
+
+def new_id() -> int:
+    st.session_state.next_id += 1
+    return st.session_state.next_id
+
+
+def mix_in_seed(items: list[dict], pool: list[dict], pool_name: str) -> list[dict]:
+    """Insert one not-yet-used seeded item at a random position (no-op when the pool is spent)."""
+    used = st.session_state.used_seeds
+    pool_name = f"{condition()}-{pool_name}"  # each condition can draw from the full pool
+    unused = [i for i in range(len(pool)) if (pool_name, i) not in used]
+    if not unused:
+        return items
+    choice = random.choice(unused)
+    used.add((pool_name, choice))
+    seed = {**pool[choice], "id": new_id(), "origin": "seeded"}
+    items = list(items)
+    items.insert(random.randint(0, len(items)), seed)
+    return items
+
+
+def set_prompts(prompts: list[dict], kind: str, message: str) -> None:
+    items = [
+        {**prompt, "id": new_id(), "type": "prompt", "origin": "gemini", "ai_correct": None}
+        for prompt in prompts
+    ]
+    if items:
+        items = mix_in_seed(items, SEEDED_PROMPTS, "prompt")
+    st.session_state.ai_prompts = items
+    st.session_state.prompt_status = (kind, message)
+
+
+# --- G4: accept / override / ignore ---------------------------------------------------------
+# Every decide_* callback takes `action` (accept | override | ignore) and, for override, the
+# user's edited version of the AI text in `final_text`. Override is offered only for the
+# brainstorming prompts; hints and methodology statements are accepted or ignored.
+
+
+def decide_prompt(prompt: dict, rank: int, action: str, final_text: str | None = None) -> None:
+    log_decision(
+        f"prompt-{prompt['id']}", prompt, action, final_text, source="prompt_bank", phase=2, method_code="9", rank=rank,
+    )
+    if action != "ignore":
+        insert_prompt(prompt["text"] if action == "accept" else final_text)
+    st.session_state.ai_prompts = [p for p in st.session_state.ai_prompts if p["id"] != prompt["id"]]
+
+
+def start_edit(item_key: str) -> None:
+    st.session_state.editing = item_key
+
+
+def cancel_edit(item_key: str) -> None:
+    st.session_state.editing = None
+    st.session_state.pop(f"edit-{item_key}", None)
+
+
+def apply_override(item_key: str, decide) -> None:
+    final_text = st.session_state.get(f"edit-{item_key}", "").strip()
+    if not final_text:
+        return  # nothing to apply; the editor stays open
+    st.session_state.editing = None
+    st.session_state.pop(f"edit-{item_key}", None)
+    decide("override", final_text)
+
+
+def render_actions(
+    item_key: str,
+    ai_text: str,
+    decide,
+    accept_label: str = "✓ Accept",
+    accept_help: str | None = None,
+    allow_override: bool = True,
+    show_question: bool = True,
+) -> None:
+    """G4: Accept / Override (edit the AI text) / Ignore, optionally under "What do you want to do?".
+
+    `decide(action, final_text=None)` applies the choice and logs it.
+    """
+    if st.session_state.get("editing") == item_key:
+        st.text_area(
+            "Edit the AI text, then apply your version",
+            value=ai_text,
+            key=f"edit-{item_key}",
+            height=110,
+        )
+        apply_col, cancel_col = st.columns(2)
+        apply_col.button("✓ Apply my version", key=f"apply-{item_key}", type="tertiary",
+                         on_click=apply_override, args=(item_key, decide))
+        cancel_col.button("Cancel", key=f"cancel-{item_key}", type="tertiary", on_click=cancel_edit, args=(item_key,))
+        return
+    if show_question:
+        st.markdown(question_html(), unsafe_allow_html=True)
+    cols = st.columns(3 if allow_override else 2)
+    accept_col, ignore_col = cols[0], cols[-1]
+    accept_col.button(accept_label, key=f"accept-{item_key}", type="tertiary", on_click=decide, args=("accept",),
+                      help=accept_help or "Use the AI text as it is")
+    if allow_override:
+        cols[1].button("✎ Override", key=f"override-{item_key}", type="tertiary", on_click=start_edit, args=(item_key,),
+                       help="Change the AI text before using it")
+    ignore_col.button("✕ Ignore", key=f"ignore-{item_key}", type="tertiary", on_click=decide, args=("ignore",),
+                      help="Leave this proposal out")
+
+
+def human_checks(phase: int) -> list[dict]:
+    """H-alone condition: the phase's seeded statements, shown without any AI framing."""
+    checks = st.session_state.human_checks
+    if phase not in checks:
+        used = st.session_state.used_seeds
+        pool_name = f"human-coach-{phase}"
+        items = []
+        for i, seed in enumerate(SEEDED_SUGGESTIONS[phase]):
+            if (pool_name, i) not in used:
+                used.add((pool_name, i))
+                items.append({**seed, "id": new_id()})
+        random.shuffle(items)
+        checks[phase] = items
+    return checks[phase]
+
+
+def decide_check(page: int, item: dict, rank: int, action: str, final_text: str | None = None) -> None:
+    phase = current_phase(page)
+    log_decision(
+        f"check-{item['id']}", item, action, final_text,
+        source="methodology_check", phase=phase, method_code=METHODS[page]["code"], rank=rank,
+    )
+    if action == "accept":  # kept on the right, like an accepted hint; the notebook is not changed
+        st.session_state.kept_checks.setdefault(page, []).append(item)
+    st.session_state.human_checks[phase] = [c for c in st.session_state.human_checks[phase] if c["id"] != item["id"]]
+
+
+# --- G3: hints ---------------------------------------------------------------------------
+
+
+def show_hint(page: int, trigger: str) -> None:
+    """Create a hint for the current method and log `show_hint`."""
+    method = METHODS[page]
+    idle = round(idle_seconds(), 1)
+    seed = next_hint_seed(method["phase"])
+    origin, ai_correct = "gemini", None
+    generated = None if seed else generate_hint(method, st.session_state.notebooks[page])
+    if seed:
+        text, confidence, missing, source = seed["text"], seed["confidence"], False, "gemini"
+        origin, ai_correct = "seeded", seed["ai_correct"]
+    elif generated:
+        text, confidence, missing = generated
+        source = "gemini"
+    else:
+        # Pre-written tips are not AI output, so they carry no AI confidence and no badge.
+        tips = HINT_TIPS.get(method["code"]) or ["Write one more sentence about what you learned today."]
+        index = st.session_state.tip_index.get(method["code"], 0)
+        st.session_state.tip_index[method["code"]] = index + 1
+        text, confidence, missing, source = tips[index % len(tips)], None, False, "tip"
+    hint = {
+        "id": new_id(), "text": text, "trigger": trigger, "trial_id": current_trial(), "page": page,
+        "source": source, "confidence": confidence, "confidence_missing": missing,
+        "origin": origin if source == "gemini" else "tip", "ai_correct": ai_correct, "type": "hint",
+    }
+    st.session_state.hint = hint
+    mark_shown(f"hint-{hint['id']}")
+    log_event(
+        "show_hint", trigger=trigger, hint_kind="nudge", hint_id=hint["id"], text=text,
+        idle_seconds=idle if trigger == "auto_after_k_time" else None, hint_source=source,
+        ai_confidence=confidence, confidence_missing=missing, origin=hint["origin"],
+    )
+
+
+SEED_HINT_RATE = 1 / 3  # share of hints that are seeded statements, while unused seeds remain
+
+
+def next_hint_seed(phase: int) -> dict | None:
+    """With the AI on, some hints are seeded statements (known ground truth)."""
+    if random.random() >= SEED_HINT_RATE:
+        return None
+    used = st.session_state.used_seeds
+    pool_name = f"{condition()}-hint-{phase}"
+    unused = [i for i in range(len(SEEDED_SUGGESTIONS[phase])) if (pool_name, i) not in used]
+    if not unused:
+        return None
+    choice = random.choice(unused)
+    used.add((pool_name, choice))
+    return SEEDED_SUGGESTIONS[phase][choice]
+
+
+HINT_EVENTS = {"accept": "use_hint", "ignore": "dismiss_hint"}
+
+
+def decide_hint(action: str, final_text: str | None = None) -> None:
+    """Accept keeps the hint in the right column (never in the notebook); ignore closes it."""
+    hint = st.session_state.hint
+    if not hint:
+        return
+    item_key = f"hint-{hint['id']}"
+    shown = st.session_state.get("shown_at", {}).get(item_key)
+    decision_ms = int(round((time.time() - shown) * 1000)) if shown else None
+    log_event(
+        HINT_EVENTS[action], trigger=hint["trigger"], hint_kind="nudge", hint_id=hint["id"],
+        hint_source=hint["source"], ai_confidence=hint["confidence"], decision_time_ms=decision_ms,
+        human_action=action, origin=hint["origin"],
+    )
+    if hint["confidence"] is not None:  # pre-written tips are not AI output: no decision record
+        method = METHODS[hint["page"]]
+        log_decision(
+            item_key, hint, action, source="hint", phase=method["phase"], method_code=method["code"],
+            rank=None, trigger=hint["trigger"],
+        )
+    if action == "accept":
+        st.session_state.kept_hints.setdefault(hint["page"], []).append(hint)
+    st.session_state.hint = None
+    touch()
+
+
+def log_help(kind: str, text: str, hint_id, confidences: list | None = None) -> None:
+    """Log AI help that the user asked for with a button (prompt bank, idea map).
+
+    For help made of several items, `ai_confidence` is their mean confidence.
+    """
+    values = [float(c) for c in (confidences or []) if c is not None]
+    log_event(
+        "show_hint", trigger="press_button", hint_kind=kind, hint_id=hint_id, text=text,
+        ai_confidence=round(sum(values) / len(values), 1) if values else None,
+    )
+    touch()
+
+
+def hide_help(kind: str) -> None:
+    if kind == "prompt_bank":
+        st.session_state.ai_prompts = []
+        st.session_state.prompt_status = ("", "")
+    elif kind == "idea_map":
+        st.session_state.idea_map = None
+    log_event("dismiss_hint", trigger="press_button", hint_kind=kind)
+    touch()
 
 
 def full_project_context() -> str:
@@ -321,11 +529,12 @@ def notes_markdown() -> str:
                 continue
             parts.append(f'### {method["code"]} · {method["title"]}\n')
             parts.append((st.session_state.notebooks[i].strip() or "_Nothing written yet._") + "\n")
-            notes = st.session_state.notes[i]
-            if notes:
-                parts.append("**Team notes**\n")
-                parts.extend(f"- {n}" for n in notes.values())
-                parts.append("")
+            for title, kept in (("Kept AI hints", st.session_state.kept_hints.get(i, [])),
+                                ("Kept methodology statements", st.session_state.kept_checks.get(i, []))):
+                if kept:
+                    parts.append(f"**{title}**\n")
+                    parts.extend(f"- {item['text']}" for item in kept)
+                    parts.append("")
     return "\n".join(parts)
 
 
@@ -398,22 +607,10 @@ CSS = """
 .phase-chips { display:grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
 .phase-chips div { border-radius: 6px; padding: 8px; text-align:center; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; }
 
-/* Coach panel */
+/* Right column: hints panel & methodology check */
 .coach-head { display:flex; gap: 12px; align-items:flex-start; margin-bottom: 14px; }
 .coach-icon { width: 40px; height: 40px; border-radius: 12px; background: #dfeae4; color: #43715e; display:flex; align-items:center; justify-content:center; font-size: 18px; flex-shrink: 0; }
-[class*="st-key-sug-"] { border: 1px solid #deded7; border-left-width: 3px; border-radius: 8px; padding: .9rem 1rem .6rem; }
-[class*="st-key-sug-add"] { border-left-color: #4f9b7d; background: #f2f8f4; }
-[class*="st-key-sug-remove"] { border-left-color: #d16b61; background: #fff5f3; }
-[class*="st-key-sug-consider"] { border-left-color: #d39a39; background: #fff9ec; }
-[class*="st-key-sug-"][class*="-high"] { box-shadow: 0 0 0 1px rgba(213,177,99,.5); }
-.rank { font-size: 10px; font-weight: 700; color: #8c8f88; margin-right: 6px; }
-.badge { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .09em; padding: 4px 8px; border-radius: 6px; }
-.badge-add { background: #dcefe5; color: #35745d; }
-.badge-remove { background: #f9dfdc; color: #a94c43; }
-.badge-consider { background: #f8e8ba; color: #936516; }
 .sug-text { font-size: 13px; line-height: 1.55; color: #4f524d; margin: 8px 0 2px; }
-.team-note { margin-top: 6px; border-radius: 6px; background: rgba(255,255,255,.7); padding: 8px 10px; font-size: 12px; line-height: 1.6; color: #686450; }
-.applied { font-size: 12px; font-weight: 600; color: #4d846f; padding: 6px 0; }
 .empty { border: 1px dashed #d5d6d0; border-radius: 12px; padding: 22px; text-align: center; font-size: 13px; color: #858781; }
 .status { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: .08em; color: #7a6b45; margin: 4px 0 10px; }
 .status.err { text-transform: none; letter-spacing: 0; font-size: 12px; color: #a94c43; }
@@ -433,6 +630,30 @@ CSS = """
 .idea-row { display:flex; gap:10px; padding:9px 0; border-top:1px solid #e0e5df; font-size:12px; line-height:1.45; color:#666b64; }
 .idea-row b { display:flex; width:22px; height:22px; align-items:center; justify-content:center; border-radius:999px; background:#dce9e2; color:#3d725b; flex-shrink:0; }
 .idea-row strong { color:#47715f; }
+
+/* Confidence badges & decision prompt */
+.conf-badge { display:inline-block; font-size: 10px; font-weight: 700; letter-spacing: .04em; padding: 3px 8px; border-radius: 999px; margin-left: 6px; white-space: nowrap; }
+.conf-badge.high { background: #dcefe5; color: #35745d; }
+.conf-badge.medium { background: #f8e8ba; color: #936516; }
+.conf-badge.low { background: #f9dfdc; color: #a94c43; }
+.decide-q { font-size: 12px; font-weight: 600; color: #4b4d48; margin: 8px 0 2px; }
+[class*="st-key-prompt-card-"] { border: 1px solid #e7d8a2; border-radius: 8px; background: rgba(255,255,255,.8); padding: .7rem .9rem .4rem; }
+[class*="st-key-hint-bubble-"], [class*="st-key-check-card-"] {
+  position: relative; border: 1px solid #cfe2d7; border-radius: 14px; background: #f2f8f4;
+  padding: .8rem 1rem .3rem; margin: 6px 0 14px; box-shadow: 0 2px 8px rgb(31 36 31 / 6%);
+  animation: hint-pop .25s ease-out;
+}
+[class*="st-key-check-card-"] { background: #fff; border-color: #deded7; animation: none; }
+[class*="st-key-hint-bubble-"]::before {
+  content: ""; position: absolute; top: -7px; left: 22px; width: 12px; height: 12px; background: #f2f8f4;
+  border-left: 1px solid #cfe2d7; border-top: 1px solid #cfe2d7; transform: rotate(45deg);
+}
+@keyframes hint-pop { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.hint-text { font-size: 14px; line-height: 1.55; color: #3f4a44; margin: 6px 0 2px; }
+.hint-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .1em; color: #4d846f; }
+.kept-item { border-top: 1px solid #e3e5df; padding: 9px 0; font-size: 13px; line-height: 1.5; color: #4f524d; }
+.kept-item .conf-badge { margin: 0 0 4px; }
+.prompt-text { font-size: 13px; line-height: 1.5; color: #4d4d4a; margin: 6px 0 0; }
 </style>
 """
 
@@ -444,32 +665,6 @@ def img_b64(path: Path) -> str:
 # --------------------------------------------------------------------------------------
 # Dialogs
 # --------------------------------------------------------------------------------------
-
-
-@st.dialog("Add a consideration")
-def comment_dialog(page: int, sid: int) -> None:
-    st.markdown(
-        '<p class="muted" style="font-size:14px">Keep this thought visible as your project develops. '
-        "You can revisit or resolve it when you have stronger evidence.</p>",
-        unsafe_allow_html=True,
-    )
-    note = st.text_area(
-        "Note for the team",
-        key=f"dlg_note_{sid}",
-        placeholder="Write a note for your team…",
-        height=120,
-    )
-    left, right = st.columns(2)
-    if left.button("Cancel", width="stretch"):
-        st.rerun()
-    if right.button("💬 Add comment", type="primary", width="stretch"):
-        if not note.strip():
-            st.warning("Write a note first.")
-            return
-        phase = current_phase(page)
-        st.session_state.notes[page][sid] = note.strip()
-        st.session_state.accepted[phase].add(sid)
-        st.rerun()
 
 
 @st.dialog("UX design methodology", width="large")
@@ -490,7 +685,8 @@ def library_dialog() -> None:
                 unsafe_allow_html=True,
             )
             for mi, method in enumerate(phase["steps"]):
-                kind = "primary" if pi == st.session_state.phase else "secondary"
+                page = st.session_state.page
+                kind = "primary" if page >= 0 and pi == current_phase(page) else "secondary"
                 if st.button(method, key=f"lib-{pi}-{mi}", type=kind, width="stretch"):
                     change_phase(pi)
                     st.rerun()
@@ -510,7 +706,9 @@ def library_dialog() -> None:
 def render_header() -> None:
     logo = img_b64(LOGO)
     pill = (
-        f'<span class="pill ok">● Gemini connected · {html.escape(MODEL)}</span>'
+        '<span class="pill off">● AI assistance off</span>'
+        if condition() == "human"
+        else f'<span class="pill ok">● Gemini connected · {html.escape(MODEL)}</span>'
         if API_KEY
         else '<span class="pill off">● No API key</span>'
     )
@@ -554,6 +752,12 @@ def render_sidebar(page: int) -> bool:
                     width="stretch",
                 )
         st.divider()
+        st.toggle(
+            "AI assistance",
+            key="ai_on",
+            on_change=touch,
+            help="Off = work without any AI (hints, prompts and idea map are hidden). Used to compare H with H+AI.",
+        )
         if st.button("📖 Book methods", type="tertiary", key="nav-library"):
             open_library = True
         st.download_button(
@@ -663,7 +867,19 @@ def render_idea_landscape() -> None:
         if not ideas:
             st.markdown('<div class="prompt-empty">Your ideas will appear here as you write them above, one per line.</div>', unsafe_allow_html=True)
             return
-        analysis = analyze_ideas(ideas, full_project_context())
+        idea_map = st.session_state.idea_map
+        left, right = st.columns([3, 1])
+        if left.button("📊 Map my ideas" if not idea_map else "📊 Map again", key="map-ideas"):
+            with st.spinner("Gemini is mapping your ideas…"):
+                idea_map = {"id": new_id(), "ideas": ideas, "analysis": analyze_ideas(ideas, full_project_context())}
+            st.session_state.idea_map = idea_map
+            log_help("idea_map", f"{len(ideas)} ideas mapped", idea_map["id"])
+        if not idea_map:
+            return
+        right.button("✕ Hide", key="hide-map", type="tertiary", on_click=hide_help, args=("idea_map",))
+        if idea_map["ideas"] != ideas:
+            st.caption("You added ideas since this map was made. Click “Map again” to include them.")
+        analysis = idea_map["analysis"]
         points = "".join(
             f'<span class="idea-point" title="{html.escape(item["text"])}" style="left:{item["x"]}%;top:{item["y"]}%">{item["id"]}</span>'
             for item in analysis
@@ -707,11 +923,12 @@ def render_notebook(page_index: int) -> None:
                 on_change=sync_notebook,
                 args=(page_index,),
             )
-        st.markdown(
-            f'<div style="display:flex;justify-content:space-between;font-size:12px">'
-            f'<span style="color:#4d846f;font-weight:500">✨ AI coach is reading</span></div>',
-            unsafe_allow_html=True,
-        )
+        if condition() == "human_ai":
+            st.markdown(
+                '<div style="display:flex;justify-content:space-between;font-size:12px">'
+                '<span style="color:#4d846f;font-weight:500">💡 AI hints appear on the right</span></div>',
+                unsafe_allow_html=True,
+            )
         if page["code"] == "9":
             ideas = idea_lines()
             st.markdown(
@@ -734,14 +951,6 @@ def render_notebook(page_index: int) -> None:
 
 
 def render_prompt_bank() -> None:
-    context = completed_project_context()
-    signature = context
-    if context and st.session_state.get("prompt_context_signature") != signature:
-        with st.spinner("Gemini is finding ways to bring this project to life…"):
-            prompts, kind, message = generate_brainstorm_prompts(context)
-        st.session_state.ai_prompts = prompts
-        st.session_state.prompt_status = (kind, message)
-        st.session_state.prompt_context_signature = signature
     with st.container(key="card-prompts"):
         head, action = st.columns([3, 1.4])
         head.markdown(
@@ -752,8 +961,12 @@ def render_prompt_bank() -> None:
         if action.button("Generate for this project", key="gen-prompts", width="stretch"):
             with st.spinner("Generating custom prompts…"):
                 prompts, kind, message = generate_brainstorm_prompts(full_project_context())
-            st.session_state.ai_prompts = prompts
-            st.session_state.prompt_status = (kind, message)
+            set_prompts(prompts, kind, message)
+            if st.session_state.ai_prompts:
+                log_help(
+                    "prompt_bank", " | ".join(p["text"] for p in st.session_state.ai_prompts), new_id(),
+                    [p.get("confidence") for p in st.session_state.ai_prompts],
+                )
 
         kind, message = st.session_state.prompt_status
         if message:
@@ -764,136 +977,95 @@ def render_prompt_bank() -> None:
         prompts = st.session_state.ai_prompts
         if not prompts:
             st.markdown(
-                '<div class="prompt-empty">Complete any earlier project section and Gemini will suggest '
-                "ways to bring your project to life here.</div>",
+                '<div class="prompt-empty">Click “Generate for this project” when you want Gemini to suggest '
+                "ways to bring your project to life.</div>",
                 unsafe_allow_html=True,
             )
             return
+        st.button("✕ Hide prompts", key="hide-prompts", type="tertiary", on_click=hide_help, args=("prompt_bank",))
         cols = st.columns(2)
         for i, prompt in enumerate(prompts):
-            cols[i % 2].button(
-                prompt,
-                key=f"prompt-{i}-{hash(prompt)}",
-                on_click=insert_prompt,
-                args=(prompt,),
-                width="stretch",
-                help="Add this prompt to your notebook",
-            )
-
-
-def render_coach(phase: int, page_index: int) -> bool:
-    page = PAGES[phase]
-    open_library = False
-    st.markdown(
-        f'<div class="coach-head"><div class="coach-icon">✨</div><div>'
-        f'<p class="card-title" style="font-size:16px">AI coach</p>'
-        f'<p class="muted" style="margin:0">{page["coach_basis"]}</p></div></div>',
-        unsafe_allow_html=True,
-    )
-
-    has_text = bool(st.session_state.notebooks[page_index].strip())
-    if st.button(
-        "✨ Review with AI coach",
-        key=f"review-{phase}",
-        type="primary",
-        width="stretch",
-        disabled=not API_KEY or not has_text,
-        help=None if API_KEY else "Add your Gemini API key to .env to enable AI reviews.",
-    ):
-        with st.spinner("The coach is reading your notebook…"):
-            try:
-                suggestions = generate_coach_suggestions(
-                    phase, st.session_state.notebooks[page_index], PHASES, PAGES
-                )
-                for suggestion in suggestions:
-                    st.session_state.next_id += 1
-                    suggestion["id"] = st.session_state.next_id
-                st.session_state.suggestions[phase] = suggestions
-                st.session_state.accepted[phase] = set()
-                st.session_state.coach_status[phase] = ("ai", f"Suggestions generated by {st.session_state.last_model} from your notebook.")
-            except Exception as error:  # noqa: BLE001
-                st.session_state.coach_status[phase] = ("err", f"Gemini error: {_short_error(error)}")
-
-    kind, message = st.session_state.coach_status[phase]
-    if message:
-        st.markdown(
-            f'<div class="status {"err" if kind == "err" else ""}">{html.escape(message)}</div>',
-            unsafe_allow_html=True,
-        )
-    elif not has_text:
-        st.caption("Write in your notebook, then ask the coach for a review. Example suggestions are shown below.")
-
-    st.markdown(
-        '<div style="display:flex;justify-content:space-between;margin:14px 0 8px">'
-        '<span class="micro" style="color:#6e716b">Ranked suggestions</span>'
-        '<span style="font-size:11px;color:#989a94">Most important first</span></div>',
-        unsafe_allow_html=True,
-    )
-
-    suggestions = st.session_state.suggestions[phase]
-    accepted = st.session_state.accepted[phase]
-    notes = st.session_state.notes[page_index]
-    for rank, s in enumerate(suggestions, 1):
-        with st.container(key=f"sug-{s['type']}-{s['id']}-{s['importance']}"):
-            top, close = st.columns([6, 1])
-            star = "★ " if s["importance"] == "high" else ""
-            top.markdown(
-                f'<span class="rank">#{rank}</span><span class="badge badge-{s["type"]}">'
-                f'{star}{html.escape(s["label"])}</span>',
-                unsafe_allow_html=True,
-            )
-            close.button(
-                "✕",
-                key=f"dismiss-{s['id']}",
-                type="tertiary",
-                on_click=dismiss_suggestion,
-                args=(phase, s["id"]),
-                help="Dismiss suggestion",
-            )
-            st.markdown(f'<p class="sug-text">{html.escape(s["text"])}</p>', unsafe_allow_html=True)
-            if s["id"] in notes:
+            mark_shown(f"prompt-{prompt['id']}")
+            with cols[i % 2], st.container(key=f"prompt-card-{prompt['id']}"):
                 st.markdown(
-                    f'<div class="team-note"><b>Team note:</b> {html.escape(notes[s["id"]])}</div>',
+                    f'{badge_html(prompt["confidence"])}<p class="prompt-text">{html.escape(prompt["text"])}</p>'
+                    "",
                     unsafe_allow_html=True,
                 )
-            if s["id"] in accepted:
-                st.markdown('<div class="applied">✓ Applied</div>', unsafe_allow_html=True)
-            elif s["type"] == "consider":
-                if st.button(f"＋ {s['action']}", key=f"act-{s['id']}", type="tertiary"):
-                    comment_dialog(page_index, s["id"])
-            else:
-                st.button(
-                    f"＋ {s['action']}",
-                    key=f"act-{s['id']}",
-                    type="tertiary",
-                    on_click=accept_suggestion,
-                    args=(page_index, s),
+                render_actions(
+                    f"prompt-{prompt['id']}", prompt["text"], functools.partial(decide_prompt, prompt, i + 1),
+                    accept_help="Add this prompt to your notebook",
                 )
 
-    if not suggestions:
-        st.markdown(
-            '<div class="empty">✅<br><b style="color:#252724">All reviewed</b><br>'
-            "Ask the AI coach for a new review as your notebook grows.</div>",
-            unsafe_allow_html=True,
-        )
 
-    st.write("")
-    with st.container(key="card-why"):
-        st.markdown(
-            f'<p class="card-title" style="font-size:12px">📖 Why this matters</p>'
-            f'<p class="muted" style="margin:6px 0 0">{page["why"]}</p>',
-            unsafe_allow_html=True,
-        )
-        if st.button("View supported methods", type="tertiary", key="why-methods"):
-            open_library = True
+def render_kept(title: str, items: list[dict], empty: str) -> None:
+    st.markdown(f'<p class="micro" style="margin-top:18px">{html.escape(title)} · {len(items)}</p>', unsafe_allow_html=True)
+    if not items:
+        st.markdown(f'<p class="muted">{html.escape(empty)}</p>', unsafe_allow_html=True)
+        return
+    for item in reversed(items):
+        badge = badge_html(item["confidence"]) if item.get("confidence") is not None and "trigger" in item else ""
+        st.markdown(f'<div class="kept-item">{badge}<div>{html.escape(item["text"])}</div></div>', unsafe_allow_html=True)
 
+
+def render_methodology_check(phase: int, page_index: int) -> None:
+    """H-alone condition: judge methodology statements with no AI framing or confidence badge."""
     st.markdown(
-        f'<div style="display:flex;justify-content:space-between;margin-top:18px;padding-top:14px;'
-        f'border-top:1px solid #deded8;font-size:12px;color:#858781">'
-        f"<span>👥 Visible to your team</span><span>{PHASES[phase]['title']} active</span></div>",
+        '<div class="coach-head"><div class="coach-icon">📋</div><div>'
+        '<p class="card-title" style="font-size:16px">Methodology check</p>'
+        f'<p class="muted" style="margin:0">{PAGES[phase]["coach_basis"]}</p></div></div>'
+        '<p class="muted">Keep the statements that are good practice for your project.</p>',
         unsafe_allow_html=True,
     )
-    return open_library
+    items = human_checks(phase)
+    for rank, item in enumerate(items[:1], 1):  # one statement at a time, like a hint
+        item_key = f"check-{item['id']}"
+        mark_shown(item_key)
+        with st.container(key=f"check-card-{item['id']}"):
+            st.markdown(f'<p class="hint-text">{html.escape(item["text"])}</p>', unsafe_allow_html=True)
+            render_actions(
+                item_key, item["applyText"] or item["text"], functools.partial(decide_check, page_index, item, rank),
+                accept_help="Keep this statement", allow_override=False, show_question=False,
+            )
+    if not items:
+        st.markdown('<div class="empty">✅<br><b style="color:#252724">All statements reviewed</b></div>', unsafe_allow_html=True)
+    render_kept("Kept statements", st.session_state.kept_checks.get(page_index, []), "Statements you keep appear here.")
+
+
+@st.fragment(run_every=5)
+def render_hint_panel(page_index: int) -> None:
+    """G3/G4 right column: AI hints pop up here (after IDLE_SECONDS idle or on request); kept hints below."""
+    ss = st.session_state
+    hint = ss.hint
+    if hint and (hint["trial_id"] != current_trial() or hint["page"] != page_index):
+        ss.hint = hint = None
+    if hint is None and idle_seconds() >= IDLE_SECONDS and ss.get("idle_hint_for") != ss.get("last_activity"):
+        ss.idle_hint_for = ss.get("last_activity")  # at most one auto hint per idle period
+        show_hint(page_index, "auto_after_k_time")
+        hint = ss.hint
+    st.markdown(
+        '<div class="coach-head"><div class="coach-icon">💡</div><div>'
+        '<p class="card-title" style="font-size:16px">AI hints</p>'
+        f'<p class="muted" style="margin:0">A hint appears here when you pause for {IDLE_SECONDS} s, '
+        "or when you ask for one.</p></div></div>",
+        unsafe_allow_html=True,
+    )
+    if hint:
+        item_key = f"hint-{hint['id']}"
+        with st.container(key=f"hint-bubble-{hint['id']}"):
+            badge = badge_html(hint["confidence"]) if hint.get("confidence") is not None else ""
+            st.markdown(
+                f'<span class="hint-title">💡 Need a nudge?</span>{badge}<p class="hint-text">{html.escape(hint["text"])}</p>',
+                unsafe_allow_html=True,
+            )
+            render_actions(
+                item_key, hint["text"], decide_hint, accept_help="Keep this hint on the side",
+                allow_override=False, show_question=False,
+            )
+    else:
+        st.button("💡 Need a hint?", key="hint-ask", type="secondary", width="stretch",
+                  on_click=show_hint, args=(page_index, "press_button"))
+    render_kept("Kept hints", ss.kept_hints.get(page_index, []), "Hints you accept are kept here.")
 
 
 def main() -> None:
@@ -907,6 +1079,7 @@ def main() -> None:
     st.markdown(CSS, unsafe_allow_html=True)
 
     page_index = st.session_state.page
+    ensure_trial(METHODS[page_index]["code"] if page_index >= 0 else None)
     open_library = render_sidebar(page_index)
     render_header()
 
@@ -915,7 +1088,7 @@ def main() -> None:
     else:
         method = METHODS[page_index]
         phase = method["phase"]
-        main_col, coach_col = st.columns([1.9, 1], gap="large")
+        main_col, side_col = st.columns([1.9, 1], gap="large")
         with main_col:
             st.markdown(
                 f'<div class="eyebrow">{PHASES[phase]["title"]} · Method {method["code"]}</div>'
@@ -924,11 +1097,15 @@ def main() -> None:
                 unsafe_allow_html=True,
             )
             render_notebook(page_index)
-            if method["code"] == "9":
+            ai_on = condition() == "human_ai"
+            if method["code"] == "9" and ai_on:
                 render_prompt_bank()
                 render_idea_landscape()
-        with coach_col:
-            open_library |= render_coach(phase, page_index)
+        with side_col:
+            if ai_on:
+                render_hint_panel(page_index)
+            else:
+                render_methodology_check(phase, page_index)
 
     if open_library:
         library_dialog()
